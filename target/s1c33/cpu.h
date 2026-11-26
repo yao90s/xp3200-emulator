@@ -63,6 +63,10 @@ static inline uint32_t s1c33_addr_mask(uint32_t core_variant)
 }
 #define S1C33_TRAP_NMI_VECTOR 7
 #define S1C33_CPU_INTERRUPT_NMI CPU_INTERRUPT_TGT_EXT_3
+#define S1C33_CPU_INTERRUPT_CMU_EDGE CPU_INTERRUPT_TGT_EXT_2
+#define S1C33_CPU_INTERRUPT_CMU_LEVEL CPU_INTERRUPT_TGT_EXT_1
+#define S1C33_CPU_INTERRUPT_CMU_WAKE (S1C33_CPU_INTERRUPT_CMU_EDGE | \
+                                     S1C33_CPU_INTERRUPT_CMU_LEVEL)
 
 /* TB flags encode an immediate extension carried across a TB boundary. */
 #define S1C33_TB_EXT_COUNT_BITS  2
@@ -132,6 +136,9 @@ struct ArchCPU {
     uint32_t stop_outside_hi;
     uint32_t trace_watch_last;      /* last observed value */
     uint32_t trace_watch_size;      /* 1/2/4 bytes */
+    bool (*cmu_sleep_notify)(void *opaque);
+    void *cmu_opaque;
+    bool cmu_auto_sleep;
 };
 
 struct S1C33CPUClass {
@@ -147,6 +154,7 @@ void s1c33_cpu_do_interrupt(CPUState *cs);
 bool s1c33_cpu_exec_interrupt(CPUState *cs, int interrupt_request);
 void s1c33_cpu_set_irq(CPUState *cs, bool pending, uint8_t vector,
                        uint8_t level);
+void s1c33_cpu_set_cmu_wake(CPUState *cs, bool pulse, bool level);
 void s1c33_cpu_raise_nmi(CPUState *cs);
 hwaddr s1c33_cpu_get_phys_page_debug(CPUState *cs, vaddr addr);
 void s1c33_cpu_dump_state(CPUState *cs, FILE *f, int flags);

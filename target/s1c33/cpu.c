@@ -85,7 +85,9 @@ static bool s1c33_cpu_has_work(CPUState *cs)
 
     /* On E08, an ITC request can release HALT while PSR masks the trap. */
     return cpu_test_interrupt(cs, S1C33_CPU_INTERRUPT_NMI) ||
-           (cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) &&
+           (env->in_sleep && cpu_test_interrupt(cs, S1C33_CPU_INTERRUPT_CMU_WAKE)) ||
+           (!cpu->cmu_auto_sleep &&
+            cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) &&
             (s1c33_cpu_irq_ready(env) ||
              (cpu->core_variant == S1C33_CORE_E08 && !env->in_sleep &&
               env->irq_pending)));
@@ -107,6 +109,7 @@ static void s1c33_cpu_reset_hold(Object *obj, ResetType type)
     }
 
     memset(env, 0, offsetof(CPUS1C33State, end_reset_fields));
+    S1C33_CPU(cs)->cmu_auto_sleep = false;
 }
 
 static ObjectClass *s1c33_cpu_class_by_name(const char *cpu_model)
@@ -253,6 +256,7 @@ static void s1c33_cpu_enter_trap(CPUState *cs, const char *name,
     }
     env->pc = handler & ~1u;
     env->in_sleep = false;
+    S1C33_CPU(cs)->cmu_auto_sleep = false;
     cs->halted = 0;
 
     qemu_log_mask(CPU_LOG_INT,
@@ -276,9 +280,22 @@ void s1c33_cpu_do_interrupt(CPUState *cs)
 
 bool s1c33_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
 {
+    S1C33CPU *cpu = S1C33_CPU(cs);
+    CPUS1C33State *env = cpu_env(cs);
+    bool cmu_wake = env->in_sleep &&
+                    (interrupt_request & S1C33_CPU_INTERRUPT_CMU_WAKE);
+
     /* The core accepts asynchronous traps after the extended instruction. */
-    if (cpu_env(cs)->ext_count != 0) {
+    if (env->ext_count != 0) {
         return false;
+    }
+
+    if (interrupt_request & S1C33_CPU_INTERRUPT_CMU_EDGE) {
+        cpu_reset_interrupt(cs, S1C33_CPU_INTERRUPT_CMU_EDGE);
+    }
+    if (cmu_wake) {
+        env->in_sleep = false;
+        cpu->cmu_auto_sleep = false;
     }
 
     if ((interrupt_request & S1C33_CPU_INTERRUPT_NMI) != 0) {
@@ -287,13 +304,14 @@ bool s1c33_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
         return true;
     }
 
-    if ((interrupt_request & CPU_INTERRUPT_HARD) != 0 &&
-        s1c33_cpu_irq_ready(cpu_env(cs))) {
+    if (!cpu->cmu_auto_sleep &&
+        (interrupt_request & CPU_INTERRUPT_HARD) != 0 &&
+        s1c33_cpu_irq_ready(env)) {
         s1c33_cpu_do_interrupt(cs);
         return true;
     }
 
-    return false;
+    return cmu_wake;
 }
 
 void s1c33_cpu_set_irq(CPUState *cs, bool pending, uint8_t vector,
@@ -316,6 +334,18 @@ void s1c33_cpu_set_irq(CPUState *cs, bool pending, uint8_t vector,
 void s1c33_cpu_raise_nmi(CPUState *cs)
 {
     cpu_interrupt(cs, S1C33_CPU_INTERRUPT_NMI);
+}
+
+void s1c33_cpu_set_cmu_wake(CPUState *cs, bool pulse, bool level)
+{
+    if (level && !cpu_test_interrupt(cs, S1C33_CPU_INTERRUPT_CMU_LEVEL)) {
+        cpu_interrupt(cs, S1C33_CPU_INTERRUPT_CMU_LEVEL);
+    } else if (!level) {
+        cpu_reset_interrupt(cs, S1C33_CPU_INTERRUPT_CMU_LEVEL);
+    }
+    if (pulse) {
+        cpu_interrupt(cs, S1C33_CPU_INTERRUPT_CMU_EDGE);
+    }
 }
 
 hwaddr s1c33_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)

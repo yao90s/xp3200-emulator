@@ -358,6 +358,10 @@ static const char *s1c33_name(uint16_t word, char *buf, size_t len)
                  extract32(word, 4, 4));
         return buf;
     }
+    if ((word & 0xfff0) == 0xa4a0) {
+        snprintf(buf, len, "ld.w %%r%u, %%idir", word & 0xf);
+        return buf;
+    }
     if (word >= 0xa400 && word <= 0xa43f) {
         snprintf(buf, len, "ld.w %%r%u, %%%s", word & 0xf,
                  s1c33_sreg(extract32(word, 4, 4)));

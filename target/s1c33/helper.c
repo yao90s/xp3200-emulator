@@ -7,6 +7,7 @@
 #include "qemu/osdep.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "exec/log.h"
@@ -637,8 +638,16 @@ static G_NORETURN void s1c33_enter_halt(CPUS1C33State *env, CPUState *cs,
                                         bool request_shutdown,
                                         bool is_sleep)
 {
+    S1C33CPU *cpu = S1C33_CPU(cs);
+
+    if (is_sleep && cpu->cmu_sleep_notify) {
+        BQL_LOCK_GUARD();
+        env->in_sleep = true;
+        cpu->cmu_auto_sleep = cpu->cmu_sleep_notify(cpu->cmu_opaque);
+    } else {
+        env->in_sleep = is_sleep;
+    }
     cs->halted = 1;
-    env->in_sleep = is_sleep;
     if (request_shutdown) {
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
     }

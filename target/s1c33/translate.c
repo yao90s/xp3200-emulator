@@ -26,6 +26,7 @@ typedef struct DisasContext {
     uint32_t ttbr_mask;
     uint32_t addr_mask;
     bool slp_as_nop;
+    bool pe_core;
     bool trace_int;
     bool resample_interrupts;
 } DisasContext;
@@ -585,16 +586,15 @@ static void gen_reti(DisasContext *ctx)
     gen_goto_register(ctx, target);
 }
 
-static void gen_software_interrupt(DisasContext *ctx, uint16_t word)
+static void gen_trap(DisasContext *ctx, uint32_t vector_offset, uint32_t return_pc)
 {
-    uint32_t vector_offset = 48 + (word & 3) * 4;
     TCGv_i32 old_psr = tcg_temp_new_i32();
     TCGv_i32 vector_addr = tcg_temp_new_i32();
     TCGv_i32 target = tcg_temp_new_i32();
 
     tcg_gen_mov_i32(old_psr, cpu_psr);
     tcg_gen_subi_i32(cpu_sp, cpu_sp, 4);
-    tcg_gen_qemu_st_i32(tcg_constant_i32(ctx->base.pc_next),
+    tcg_gen_qemu_st_i32(tcg_constant_i32(return_pc),
                         cpu_sp, 0, MO_LEUL);
     tcg_gen_subi_i32(cpu_sp, cpu_sp, 4);
     tcg_gen_qemu_st_i32(old_psr, cpu_sp, 0, MO_LEUL);
@@ -613,6 +613,23 @@ static void gen_software_interrupt(DisasContext *ctx, uint16_t word)
     tcg_gen_mov_i32(cpu_pc, target);
     tcg_gen_lookup_and_goto_ptr();
     ctx->base.is_jmp = DISAS_NORETURN;
+}
+
+static void gen_software_interrupt(DisasContext *ctx, uint16_t word)
+{
+    gen_trap(ctx, 48 + (word & 3) * 4, ctx->base.pc_next);
+}
+
+static bool gen_removed_pe_instruction(DisasContext *ctx, uint16_t word)
+{
+    if (!ctx->pe_core) {
+        return false;
+    }
+    /* S1C33E08 table I.5.3.5: undefined instruction, vector 3. */
+    tcg_gen_andi_i32(cpu_idir, cpu_idir, 0xffff0000);
+    tcg_gen_ori_i32(cpu_idir, cpu_idir, word);
+    gen_trap(ctx, 3 * 4, ctx->pc);
+    return true;
 }
 
 static void gen_retd(DisasContext *ctx)
@@ -1544,7 +1561,9 @@ static void translate_one(DisasContext *ctx, uint16_t word)
         return;
     }
     if (word >= 0xb200 && word <= 0xb2f0 && (word & 0xf) == 0) {
-        gen_mac(ctx, word);
+        if (!gen_removed_pe_instruction(ctx, word)) {
+            gen_mac(ctx, word);
+        }
         return;
     }
     if (word >= 0xbf40 && word <= 0xbf5f) {
@@ -1583,14 +1602,18 @@ static void translate_one(DisasContext *ctx, uint16_t word)
         return;
     }
     if ((word & 0xff00) == 0x9600) {
-        gen_mirror(ctx, word);
+        if (!gen_removed_pe_instruction(ctx, word)) {
+            gen_mirror(ctx, word);
+        }
         return;
     }
     if (word >= 0x8a00 && word <= 0x8eff &&
         extract32(word, 8, 2) == 2 &&
         extract32(word, 10, 3) >= 2 &&
         extract32(word, 10, 3) <= 3) {
-        gen_class4_scan(ctx, word);
+        if (!gen_removed_pe_instruction(ctx, word)) {
+            gen_class4_scan(ctx, word);
+        }
         return;
     }
     if (word >= 0x8b00 && word <= 0x9bf0 &&
@@ -1598,7 +1621,9 @@ static void translate_one(DisasContext *ctx, uint16_t word)
         extract32(word, 10, 3) >= 2 &&
         extract32(word, 10, 3) <= 6 &&
         (word & 0xf) == 0) {
-        gen_class4_div(ctx, word);
+        if (!gen_removed_pe_instruction(ctx, word)) {
+            gen_class4_div(ctx, word);
+        }
         return;
     }
     if (word >= 0x6800 && word <= 0x6bff) {
@@ -1629,7 +1654,13 @@ static void translate_one(DisasContext *ctx, uint16_t word)
         gen_ld_reg_to_special(ctx, word);
         return;
     }
-    if (word >= 0xa400 && word <= 0xa43f) {
+    if (ctx->pe_core && (word & 0xfff0) == 0xa4a0) {
+        tcg_gen_mov_i32(cpu_regs[word & 0xf], cpu_idir);
+        gen_clear_ext(ctx);
+        return;
+    }
+    if ((word >= 0xa400 && word <= 0xa43f) ||
+        (ctx->pe_core && (word & 0xfff0) == 0xa480)) {
         gen_ld_special_to_reg(ctx, word);
         return;
     }
@@ -1716,6 +1747,7 @@ void s1c33_translate_code(CPUState *cs, TranslationBlock *tb,
     DisasContext dc = { };
 
     dc.slp_as_nop = cpu->slp_as_nop;
+    dc.pe_core = cpu->core_variant == S1C33_CORE_E08;
     dc.ttbr_mask = s1c33_ttbr_mask(cpu->core_variant);
     dc.addr_mask = s1c33_addr_mask(cpu->core_variant);
     dc.trace_int = cpu->trace_int;

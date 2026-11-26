@@ -180,6 +180,9 @@ L05 是 28 位内部地址总线、TTBR bit31:28 固定 0；E08 保持完整 32 
 `0x10000000` 以上）。差异由 CPU 的 `core-variant` 属性选择（默认 `l05`），
 `-M g9001` 会选 `e08`，所以两边互不影响。
 
+G9001 执行 C33 PE 手册列出的九条已移除指令时会触发未定义指令异常。板级模型支持
+RTC 日历和周期中断，以及 `slp-as-nop=off` 下的 RTC 深睡唤醒和 CMU 自动时钟恢复。
+
 改过 `target/s1c33` 后请同时跑两个冒烟脚本（需要自备镜像）：
 
 ```bash
@@ -205,6 +208,9 @@ M="g9001,nand-image=$NAND,nand-bad-blocks=286:509:1303:1305:2319:3343:4806"
 ```
 
 等到 640×480 的「複数辞書一括検索」界面出现，再聚焦窗口操作。NAND 默认只读打开，固件改动保存在本次进程的内存覆盖层。用 `,audio-player=ffplay` 启用词典录音播放，或用 `,audio-output=pronunciation.mp3` 导出最近一次发音。
+
+`audio-player` 也可播放蜂鸣器和模拟的 HSDMA0/I²S PCM。用 `,beep-output=buzzer.wav`
+导出最近一次蜂鸣，或用 `,pcm-output=pcm.wav` 导出最近一段 PCM 播放。
 
 | 操作 | PC 键 |
 |---|---|

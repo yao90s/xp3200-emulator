@@ -33,7 +33,9 @@
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/memory.h"
+#include "system/reset.h"
 #include "system/runstate.h"
+#include "system/rtc.h"
 #include "system/system.h"
 #include "qemu/timer.h"
 #include "ui/console.h"
@@ -100,18 +102,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(G9001MachineState, G9001_MACHINE)
 #define G9001_IO_MISC_BOOT      0x000018   /* pMISC_BOOT */
 #define G9001_IO_INT_PK01L      0x000262   /* key input priority */
 #define G9001_IO_INT_PLCDC      0x000269   /* LCDC priority */
+#define G9001_IO_INT_PRTC       0x00026b   /* RTC priority */
 #define G9001_IO_INT_EK01_EP03  0x000270
 #define G9001_IO_INT_E16T01     0x000272
 #define G9001_IO_INT_E16T45     0x000274
+#define G9001_IO_INT_ERTC       0x000277   /* also port input 4-7 and ADC */
 #define G9001_IO_INT_ELCDC      0x000278
 #define G9001_IO_INT_FK01_FP03  0x000280
 #define G9001_IO_INT_FDMA       0x000281
 #define G9001_IO_INT_F16T01     0x000282
 #define G9001_IO_INT_F16T45     0x000284
+#define G9001_IO_INT_FRTC       0x000287   /* also port input 4-7 and ADC */
 #define G9001_IO_INT_FLCDC      0x000288
 #define G9001_IO_INT_HSD23_TRIG 0x000299
 #define G9001_IO_INT_HSD_SWTRIG 0x00029a
 #define G9001_IO_INT_RSTONLY    0x00029f
+#define G9001_IO_INT_RTC_BIT    BIT(2)
 #define G9001_IO_CARDSETUP      0x000300   /* pCARDSETUP */
 #define G9001_IO_CARDFUNCSEL    0x000302   /* pCARDFUNCSEL05 */
 #define G9001_IO_ECC_TRIGSEL    0x000310
@@ -177,9 +183,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(G9001MachineState, G9001_MACHINE)
 #define G9001_IO_CMU_GATEDCLK0  0x001b00
 #define G9001_IO_CMU_GATEDCLK1  0x001b04
 #define G9001_IO_CMU_CLKCNTL    0x001b08
+#define G9001_IO_CMU_PLL        0x001b0c
 #define G9001_IO_CMU_OPT        0x001b14
+#define G9001_CMU_WAKEUPWT      BIT(0)
+#define G9001_CMU_TMHSP         BIT(2)
+#define G9001_CMU_SOSC1         BIT(0)
+#define G9001_CMU_SOSC3         BIT(1)
+#define G9001_CMU_PLLPOWR       BIT(0)
+#define G9001_OSC1_HZ           32768
+#define G9001_OSC3_HZ           48000000
+#define G9001_CMU_SWITCH_CYCLES 32
 #define G9001_IO_CMU_PROTECT    0x001b24
 #define G9001_IO_T16_0CA        0x000780   /* pT16_CA0 */
+#define G9001_IO_T16_0CLKCTL    0x0007e0   /* pT16_CLKCTL_0 */
+#define G9001_T16_0_INDEX       0
 #define G9001_IO_T16_4CA        0x0007a0   /* pT16_CA4 */
 #define G9001_IO_T16_5CA        0x0007a8   /* pT16_CA5 */
 #define G9001_IO_T16_5CLKCTL    0x0007ea   /* pT16_CLKCTL_5 */
@@ -193,6 +210,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(G9001MachineState, G9001_MACHINE)
 /* GPIO: PnD = 0x300380 + 2n, PnDIR = PnD + 1, Pxy function = 0x3003A0 + ... */
 #define G9001_IO_PORT_BASE      0x000380
 #define G9001_IO_PORT_FUNC_BASE 0x0003a0
+#define G9001_IO_P1_03_CFP     (G9001_IO_PORT_FUNC_BASE + 2)
+
+#define G9001_BEEP_RATE        48000
+#define G9001_BEEP_MAX_SECONDS 5
 #define G9001_IO_KEYINTSEL      0x0003d0
 #define G9001_IO_KEYCMP0        0x0003d2
 #define G9001_IO_KEYCMP1        0x0003d3
@@ -311,6 +332,8 @@ typedef struct G9001MachineState {
     char *nand_image_path;
     char *audio_player;
     char *audio_output;
+    char *beep_output;
+    char *pcm_output;
     uint32_t nand_id;
     char *nand_bad_blocks;
     bool nand_save;
@@ -388,6 +411,14 @@ typedef struct G9001T16 {
     uint64_t last_ns;
 } G9001T16;
 
+typedef struct G9001Beep {
+    int64_t start_ns;
+    uint32_t clock_hz;
+    unsigned period_half_ticks;
+    unsigned low_half_ticks;
+    bool inverted;
+} G9001Beep;
+
 typedef struct G9001Mmc {
     int fd;
     uint32_t sectors;
@@ -440,6 +471,9 @@ typedef struct G9001Mp3 {
 } G9001Mp3;
 
 typedef struct G9001State {
+    QEMUTimer *pcm_timer;
+    GByteArray *pcm_clip;
+    unsigned pcm_rate;
     uint8_t io[G9001_IO_SIZE];
     uint8_t lcdc_seen[G9001_IO_SIZE];
     bool lcd_dirty;
@@ -513,6 +547,13 @@ typedef struct G9001State {
 
     /* System tick, LCD and keyboard timers. */
     G9001T16 t16[3];
+    G9001Beep beep;
+    int64_t rtc_tick_ns;
+    int64_t rtc_edge_read_until_ns;
+    QEMUTimer *rtc_timer;
+    QEMUTimer *cmu_timer;
+    uint32_t cmu_active_hz;
+    uint32_t cmu_resume_hz;
     QEMUTimer *t16_timer;
     uint32_t t16_hz;
 
@@ -1005,8 +1046,13 @@ static void g9001_nand_byte(G9001State *s, bool command, bool address,
             g9001_nand_store_page(s);
         }
         n->cmd = *value;
-        n->data_ptr = 0;
-        n->program_loaded = false;
+        if (n->cmd == 0x85 && n->phase == G9001_NAND_PROGRAM) {
+            /* Random data input changes the column in the current page. */
+            n->addr_count = 0;
+        } else {
+            n->data_ptr = 0;
+            n->program_loaded = false;
+        }
         if (s->trace_nand) {
             info_report("g9001-nand: cmd 0x%02x pc=0x%08x", *value,
                         g9001_current_pc());
@@ -1116,7 +1162,12 @@ static void g9001_nand_byte(G9001State *s, bool command, bool address,
     if (write) {
         switch (n->phase) {
         case G9001_NAND_PROGRAM:
-            if (n->addr_count >= 3) {
+            if (n->cmd == 0x85 && n->addr_count == 2 && n->program_loaded) {
+                n->col = n->addr[0] | (n->addr[1] << 8);
+                n->addr_count = 0;
+                n->data_ptr = n->col;
+                n->raw_stream = g9001_nand_raw_col(s);
+            } else if (n->cmd == 0x80 && n->addr_count >= 3) {
                 g9001_nand_latch_addr(s);
                 n->data_ptr = n->col;
                 n->raw_stream = g9001_nand_raw_col(s);
@@ -2524,6 +2575,7 @@ typedef struct G9001IrqSource {
 } G9001IrqSource;
 
 static const G9001IrqSource g9001_irq_sources[] = {
+    { G9001_IO_INT_FDMA, 0x0271, 0x0263, 0, BIT(0), 22, "HSDMA0" },
     { G9001_IO_INT_FK01_FP03, G9001_IO_INT_EK01_EP03,
       G9001_IO_INT_PK01L, 0, BIT(4), 20, "FPK0" },
     { G9001_IO_INT_FK01_FP03, G9001_IO_INT_EK01_EP03,
@@ -2534,6 +2586,8 @@ static const G9001IrqSource g9001_irq_sources[] = {
     { G9001_IO_INT_F16T45, G9001_IO_INT_E16T45, 0x0268, 0, 0x08, 47, "16TM4A" },
     { G9001_IO_INT_F16T45, G9001_IO_INT_E16T45, 0x0268, 4, 0x40, 50, "16TM5B" },
     { G9001_IO_INT_F16T45, G9001_IO_INT_E16T45, 0x0268, 4, 0x80, 51, "16TM5A" },
+    { G9001_IO_INT_FRTC, G9001_IO_INT_ERTC, G9001_IO_INT_PRTC, 0,
+      G9001_IO_INT_RTC_BIT, 65, "RTC" },
 };
 
 static const struct {
@@ -2541,7 +2595,7 @@ static const struct {
     uint16_t flag;
     uint8_t shift;
 } g9001_t16_regs[] = {
-    { G9001_IO_T16_0CA, G9001_IO_INT_F16T01, 0 },
+    [G9001_T16_0_INDEX] = { G9001_IO_T16_0CA, G9001_IO_INT_F16T01, 0 },
     { G9001_IO_T16_4CA, G9001_IO_INT_F16T45, 0 },
     [G9001_T16_5_INDEX] = { G9001_IO_T16_5CA, G9001_IO_INT_F16T45, 4 },
 };
@@ -2606,12 +2660,13 @@ static uint32_t g9001_t16_input_hz(G9001State *s, unsigned index)
     /* E08 manual IV.1.8.3: timer input is the divided MCLK. */
     static const uint16_t timer_div[] = { 1, 2, 4, 16, 64, 256, 1024, 4096 };
     static const uint8_t osc3_div[] = { 1, 2, 4, 8, 16, 32, 1, 1 };
-    uint8_t clock = s->io[G9001_IO_T16_5CLKCTL];
+    uint8_t clock = s->io[index == G9001_T16_5_INDEX ?
+                         G9001_IO_T16_5CLKCTL : G9001_IO_T16_0CLKCTL];
     uint8_t clock_div = s->io[G9001_IO_CMU_CLKCNTL + 1];
     unsigned source = extract32(s->io[G9001_IO_CMU_CLKCNTL], 2, 2);
     uint32_t mclk_hz = 48000000;
 
-    if (index != G9001_T16_5_INDEX) {
+    if (index != G9001_T16_0_INDEX && index != G9001_T16_5_INDEX) {
         return s->t16_hz ?: 32768;
     }
     if (!(clock & BIT(3))) {
@@ -2628,6 +2683,11 @@ static uint32_t g9001_t16_input_hz(G9001State *s, unsigned index)
     }
     mclk_hz >>= extract32(clock_div, 4, 1);
     return mclk_hz / timer_div[clock & 7];
+}
+
+static uint32_t g9001_t16_0_compare_a(const G9001T16 *t)
+{
+    return (t->ctl & BIT(6)) ? t->ca / 2 : t->ca;
 }
 
 /* Advance the timer counter by the time elapsed since the last update. */
@@ -2647,6 +2707,27 @@ static void g9001_t16_advance(G9001State *s, unsigned index)
     t->frac = rate_ns % NANOSECONDS_PER_SECOND;
     t->last_ns = now;
 
+    if (index == G9001_T16_0_INDEX && counts) {
+        uint32_t period = (uint32_t)t->cb + 1;
+        uint32_t compare_a = g9001_t16_0_compare_a(t);
+        uint32_t counter = t->counter;
+        uint32_t to_b = counter <= t->cb ? period - counter :
+                        UINT16_MAX + 1u - counter + period;
+        uint32_t to_a = compare_a >= counter ? compare_a + 1 - counter :
+                        to_b + compare_a + 1;
+
+        if (compare_a <= t->cb && counts >= to_a) {
+            *flags |= BIT(3);
+        }
+        if (counts >= to_b) {
+            *flags |= BIT(2);
+            t->counter = (counts - to_b) % period;
+        } else {
+            t->counter += counts;
+        }
+        return;
+    }
+
     while (counts-- > 0) {
         t->counter++;
         if (t->counter == t->ca) {
@@ -2657,6 +2738,35 @@ static void g9001_t16_advance(G9001State *s, unsigned index)
             t->counter = 0;
         }
     }
+}
+
+static void g9001_t16_schedule(G9001State *s)
+{
+    G9001T16 *t = &s->t16[G9001_T16_0_INDEX];
+    uint8_t enables = s->io[G9001_IO_INT_E16T01];
+    uint32_t hz = g9001_t16_input_hz(s, G9001_T16_0_INDEX);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t deadline = now + SCALE_MS;
+
+    if (t->running && !(t->ctl & BIT(3)) && hz && (enables & 0x0c)) {
+        uint32_t to_b = t->counter <= t->cb ? t->cb + 1u - t->counter :
+                        UINT16_MAX + 1u - t->counter + t->cb + 1u;
+        uint32_t ticks = enables & BIT(2) ? to_b : UINT32_MAX;
+        uint32_t compare_a = g9001_t16_0_compare_a(t);
+
+        if ((enables & BIT(3)) && compare_a <= t->cb) {
+            uint32_t to_a = compare_a >= t->counter ?
+                            compare_a + 1 - t->counter : to_b + compare_a + 1;
+            ticks = MIN(ticks, to_a);
+        }
+        if (ticks != UINT32_MAX) {
+            int64_t next = t->last_ns +
+                DIV_ROUND_UP(ticks * (uint64_t)NANOSECONDS_PER_SECOND - t->frac,
+                             hz);
+            deadline = MIN(deadline, next);
+        }
+    }
+    timer_mod_anticipate_ns(s->t16_timer, deadline);
 }
 
 static void g9001_t16_write(G9001State *s, unsigned index, hwaddr off, uint8_t v)
@@ -2708,7 +2818,7 @@ static void g9001_t16_cb(void *opaque)
         s->area7_ptr[G9001_FLAG_EVENT - G9001_AREA7_BASE] = 1;
         s->area7_ptr[G9001_FLAG_PHASE - G9001_AREA7_BASE] = 2;
     }
-    timer_mod(s->t16_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+    g9001_t16_schedule(s);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2890,7 +3000,7 @@ static const uint8_t *g9001_mp3_sdram(G9001State *s, uint32_t addr, size_t len)
     return s->sdram_ptr + (addr - G9001_SDRAM_BASE);
 }
 
-static void g9001_mp3_player_exited(GPid pid, int status, gpointer opaque)
+static void g9001_audio_player_exited(GPid pid, int status, gpointer opaque)
 {
     char *path = opaque;
     g_autoptr(GError) error = NULL;
@@ -2903,47 +3013,204 @@ static void g9001_mp3_player_exited(GPid pid, int status, gpointer opaque)
     g_spawn_close_pid(pid);
 }
 
-static void g9001_mp3_play(G9001State *s)
+static void g9001_play_clip(const char *player, const char *output,
+                            const char *format, const uint8_t *data, size_t len)
 {
-    G9001MachineState *gms = G9001_MACHINE(s->machine);
-    GByteArray *clip = s->mp3.clip;
     g_autoptr(GError) error = NULL;
     g_autofree char *path = NULL;
     GPid pid;
     int fd;
     ssize_t written;
     const char *argv[] = {
-        gms->audio_player, "-autoexit", "-nodisp", "-loglevel", "error",
-        "-f", "mp3", NULL, NULL,
+        player, "-autoexit", "-nodisp", "-loglevel", "error",
+        "-f", format, NULL, NULL,
     };
 
-    if (gms->audio_output &&
-        !g_file_set_contents(gms->audio_output, (char *)clip->data, clip->len,
-                             &error)) {
-        warn_report("g9001: cannot save pronunciation: %s", error->message);
+    if (output &&
+        !g_file_set_contents(output, (const char *)data, len, &error)) {
+        warn_report("g9001: cannot save %s audio: %s", format, error->message);
         g_clear_error(&error);
     }
-    if (!gms->audio_player) {
+    if (!player) {
         return;
     }
-    fd = g_file_open_tmp("qemu-g9001-mp3-XXXXXX", &path, &error);
+    fd = g_file_open_tmp("qemu-g9001-audio-XXXXXX", &path, &error);
     if (fd < 0) {
         warn_report("g9001: cannot create audio file: %s", error->message);
         return;
     }
-    written = qemu_write_full(fd, clip->data, clip->len);
+    written = qemu_write_full(fd, data, len);
     close(fd);
     argv[7] = path;
-    if (written == clip->len &&
+    if (written == len &&
         g_spawn_async(NULL, (char **)argv, NULL,
                       G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD,
                       NULL, NULL, &pid, &error)) {
-        g_child_watch_add(pid, g9001_mp3_player_exited, g_steal_pointer(&path));
+        g_child_watch_add(pid, g9001_audio_player_exited, g_steal_pointer(&path));
     } else {
-        warn_report("g9001: cannot play pronunciation: %s",
+        warn_report("g9001: cannot play %s audio: %s", format,
                     error ? error->message : "cannot write audio file");
         g_unlink(path);
     }
+}
+
+static void g9001_beep_play(G9001MachineState *gms, const G9001Beep *beep,
+                            int64_t now)
+{
+    uint64_t ns = MIN(now - beep->start_ns,
+                      G9001_BEEP_MAX_SECONDS * (int64_t)NANOSECONDS_PER_SECOND);
+    unsigned samples = ns * G9001_BEEP_RATE / NANOSECONDS_PER_SECOND;
+    const uint8_t header[] = {
+        'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 8, 0,
+        'd', 'a', 't', 'a', 0, 0, 0, 0,
+    };
+    unsigned padding = samples & 1;
+    g_autofree uint8_t *wav = NULL;
+
+    if (!samples) {
+        return;
+    }
+    wav = g_malloc(sizeof(header) + samples + padding);
+    memcpy(wav, header, sizeof(header));
+    stl_le_p(wav + 4, sizeof(header) - 8 + samples + padding);
+    stl_le_p(wav + 24, G9001_BEEP_RATE);
+    stl_le_p(wav + 28, G9001_BEEP_RATE);
+    stl_le_p(wav + 40, samples);
+    for (unsigned i = 0; i < samples; i++) {
+        uint64_t half_ticks = (uint64_t)i * 2 * beep->clock_hz / G9001_BEEP_RATE;
+        bool high = half_ticks % beep->period_half_ticks >= beep->low_half_ticks;
+
+        wav[sizeof(header) + i] = high != beep->inverted ? 160 : 96;
+    }
+    if (padding) {
+        wav[sizeof(header) + samples] = 0;
+    }
+    g9001_play_clip(gms->audio_player, gms->beep_output, "wav", wav,
+                    sizeof(header) + samples + padding);
+}
+
+/* Playback timing for the 32-bit stereo HSDMA0 -> I2S mode. The audio
+ * capture records PCM sent to the codec, before its analog controls. */
+static void g9001_pcm_finish(G9001State *s)
+{
+    G9001MachineState *gms = G9001_MACHINE(qdev_get_machine());
+    static const uint8_t header[44] = {
+        'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E',
+        'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 2, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 16, 0,
+        'd', 'a', 't', 'a', 0, 0, 0, 0,
+    };
+    GByteArray *clip = s->pcm_clip;
+    g_autofree uint8_t *wav = NULL;
+
+    if (!clip || !clip->len) {
+        return;
+    }
+    wav = g_malloc(sizeof(header) + clip->len);
+    memcpy(wav, header, sizeof(header));
+    stl_le_p(wav + 4, sizeof(header) - 8 + clip->len);
+    stl_le_p(wav + 24, s->pcm_rate);
+    stl_le_p(wav + 28, s->pcm_rate * 4);
+    stl_le_p(wav + 40, clip->len);
+    memcpy(wav + sizeof(header), clip->data, clip->len);
+    g9001_play_clip(gms->audio_player, gms->pcm_output, "wav", wav,
+                    sizeof(header) + clip->len);
+    g_byte_array_set_size(clip, 0);
+}
+
+static void g9001_pcm_done(void *opaque)
+{
+    G9001State *s = opaque;
+    unsigned frames = lduw_le_p(&s->io[0x1120]);
+    uint32_t addr = ldl_le_p(&s->io[0x1164]);
+    uint8_t block[1024];
+
+    /* DMA can complete while P04–P07 are still GPIO. Capture only PCM
+     * routed to the codec by all four pin functions and I2SOUTEN. */
+    if (s->pcm_clip && s->pcm_clip->len < 4 * MiB &&
+        s->io[0x03a1] == 0xaa && (s->io[0x1c00] & 0x40)) {
+        for (unsigned done = 0; done < frames;) {
+            unsigned count = MIN(frames - done, sizeof(block) / 4);
+
+            address_space_read(&address_space_memory, addr + done * 4,
+                               MEMTXATTRS_UNSPECIFIED, block, count * 4);
+            for (unsigned i = 0; i < count; i++) {
+                uint32_t stereo = ldl_le_p(block + i * 4);
+                stl_le_p(block + i * 4, (stereo >> 16) | (stereo << 16));
+            }
+            g_byte_array_append(s->pcm_clip, block, count * 4);
+            done += count;
+        }
+    }
+    stl_le_p(&s->io[0x1164], addr + frames * 4);
+    stw_le_p(&s->io[0x1120], 0);
+    s->io[0x112c] = 0;
+    s->io[0x1c14] = 1;
+    s->io[G9001_IO_INT_FDMA] |= BIT(0);
+    g9001_update_irq(s);
+}
+
+static void g9001_pcm_arm(G9001State *s)
+{
+    unsigned frames = lduw_le_p(&s->io[0x1120]);
+
+    if (!(s->io[0x112c] & 1) || !(s->io[0x1c0c] & 1) ||
+        (s->io[0x0298] & 15) != 9 || !(s->io[0x1162] & 1) ||
+        !(s->io[0x1123] & 0x80) ||
+        ldl_le_p(&s->io[0x1168]) != 0x301c20 || !frames) {
+        timer_del(s->pcm_timer);
+        return;
+    }
+    if ((s->io[0x1c04] == 20 && s->io[0x1c08] == 3) ||
+        (s->io[0x1c04] == 13 && s->io[0x1c08] == 5)) {
+        /* Stock AUDIO.DLL and codec PLL presets for the same WAV rate. */
+        s->pcm_rate = 11025;
+    } else {
+        s->pcm_rate = 48000000 / ((s->io[0x1c04] & 63) + 1) /
+                      (64 * ((s->io[0x1c08] & 7) + 1));
+    }
+    s->io[0x1c14] = 0;
+    timer_mod(s->pcm_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (uint64_t)frames * NANOSECONDS_PER_SECOND / s->pcm_rate);
+}
+
+/* P1.0 is the board's TM0 buzzer output, independent of host key events. */
+static void g9001_beep_update(G9001State *s)
+{
+    G9001MachineState *gms = G9001_MACHINE(s->machine);
+    G9001T16 *t = &s->t16[G9001_T16_0_INDEX];
+    G9001Beep *beep = &s->beep;
+    uint32_t hz = 0;
+    unsigned period = 2u * (t->cb + 1u);
+    unsigned low = t->ctl & BIT(6) ? MAX(2, t->ca) : 2u * (t->ca + 1u);
+    bool inverted = t->ctl & BIT(4);
+    int64_t now;
+
+    if (!gms->audio_player && !gms->beep_output) {
+        return;
+    }
+    if (t->running && (t->ctl & BIT(2)) && !(t->ctl & BIT(3)) &&
+        (s->io[G9001_IO_P1_03_CFP] & 3) == 1 && low < period) {
+        hz = g9001_t16_input_hz(s, G9001_T16_0_INDEX);
+    }
+    if (hz == beep->clock_hz && (!hz ||
+        (period == beep->period_half_ticks && low == beep->low_half_ticks &&
+         inverted == beep->inverted))) {
+        return;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (beep->clock_hz) {
+        g9001_beep_play(gms, beep, now);
+    }
+    *beep = (G9001Beep) {
+        .start_ns = now,
+        .clock_hz = hz,
+        .period_half_ticks = period,
+        .low_half_ticks = low,
+        .inverted = inverted,
+    };
 }
 
 static void g9001_mp3_open(G9001State *s, uint32_t addr)
@@ -3011,7 +3278,10 @@ static void g9001_mp3_submit(G9001State *s, uint32_t size)
         mp3->collecting = false;
         g9001_mp3_trim_padding(mp3->clip);
         if (mp3->clip->len) {
-            g9001_mp3_play(s);
+            G9001MachineState *gms = G9001_MACHINE(s->machine);
+
+            g9001_play_clip(gms->audio_player, gms->audio_output, "mp3",
+                            mp3->clip->data, mp3->clip->len);
         } else {
             mp3->status = -1; /* MP3DEC_ERR_CANT_FIND_SYNC */
         }
@@ -3064,11 +3334,275 @@ static void g9001_mp3_write(G9001State *s, unsigned offset, uint32_t value)
     }
 }
 
+#define G9001_RTC_INTSTAT 0x1900
+#define G9001_RTC_INTMODE 0x1904
+#define G9001_RTC_CTRL 0x1908
+#define G9001_RTC_ACCESS 0x190c
+#define G9001_RTC_SEC 0x1910
+#define G9001_RTC_MIN 0x1914
+#define G9001_RTC_WEEK 0x1928
+
+#define G9001_RTC_PENDING BIT(0)
+#define G9001_RTC_INT_ENABLE BIT(0)
+#define G9001_RTC_INT_LEVEL BIT(1)
+#define G9001_RTC_COUNTER_STOP (BIT(0) | BIT(1)) /* RTCRST or RTCSTP */
+
+static unsigned g9001_rtc_bcd(unsigned value)
+{
+    return ((value / 10) << 4) | (value % 10);
+}
+
+static unsigned g9001_rtc_binary(unsigned value)
+{
+    return (value >> 4) * 10 + (value & 15);
+}
+
+static void g9001_rtc_store(G9001State *s, const struct tm *date)
+{
+    uint8_t *r = s->io + G9001_RTC_SEC;
+    unsigned hour = date->tm_hour;
+
+    r[0] = g9001_rtc_bcd(date->tm_sec);
+    r[4] = g9001_rtc_bcd(date->tm_min);
+    if (s->io[G9001_RTC_CTRL] & 0x10) {
+        r[8] = g9001_rtc_bcd(hour);
+    } else {
+        r[8] = g9001_rtc_bcd(hour % 12 ?: 12) | (hour >= 12 ? 0x40 : 0);
+    }
+    r[12] = g9001_rtc_bcd(date->tm_mday);
+    r[16] = g9001_rtc_bcd(date->tm_mon + 1);
+    r[20] = g9001_rtc_bcd(date->tm_year % 100);
+    r[24] = date->tm_wday;
+}
+
+/* E08 calendar counters tick with virtual time. HOLD exposes one snapshot. */
+static void g9001_rtc_update(G9001State *s)
+{
+    const uint8_t *r = s->io + G9001_RTC_SEC;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t elapsed = (now - s->rtc_tick_ns) / NANOSECONDS_PER_SECOND;
+    struct tm date = { 0 };
+    time_t before, after;
+    unsigned hour;
+
+    if (s->io[G9001_RTC_CTRL] & G9001_RTC_COUNTER_STOP) {
+        s->rtc_tick_ns = now;
+        return;
+    }
+    if (elapsed <= 0 || (s->io[G9001_RTC_ACCESS] & 1)) {
+        return;
+    }
+    s->rtc_tick_ns += elapsed * NANOSECONDS_PER_SECOND;
+    date.tm_sec = g9001_rtc_binary(r[0] & 0x7f);
+    date.tm_min = g9001_rtc_binary(r[4] & 0x7f);
+    hour = g9001_rtc_binary(r[8] & 0x3f);
+    if (!(s->io[G9001_RTC_CTRL] & 0x10)) {
+        hour = hour % 12 + ((r[8] & 0x40) ? 12 : 0);
+    }
+    date.tm_hour = hour;
+    date.tm_mday = g9001_rtc_binary(r[12] & 0x3f);
+    date.tm_mon = (int)g9001_rtc_binary(r[16] & 0x1f) - 1;
+    date.tm_year = 100 + g9001_rtc_binary(r[20]);
+    if (date.tm_mday < 1 || date.tm_mon < 0 || date.tm_mon > 11) {
+        return;
+    }
+    before = timegm(&date);
+    after = before + elapsed;
+    if (gmtime_r(&after, &date)) {
+        g9001_rtc_store(s, &date);
+    }
+}
+
+static bool g9001_rtc_held(G9001State *s)
+{
+    return (s->io[G9001_RTC_INTMODE] & G9001_RTC_INT_LEVEL) &&
+           (s->io[G9001_RTC_INTSTAT] & G9001_RTC_PENDING);
+}
+
+static void g9001_rtc_update_irq(G9001State *s, bool tick)
+{
+    uint8_t mode = s->io[G9001_RTC_INTMODE];
+    bool enabled = mode & G9001_RTC_INT_ENABLE;
+    bool level_mode = mode & G9001_RTC_INT_LEVEL;
+    bool asserted = g9001_rtc_held(s);
+    bool strict_sleep = s->cpu && !s->cpu->slp_as_nop;
+    bool wake_wait = strict_sleep &&
+                     (s->io[G9001_IO_CMU_OPT] & G9001_CMU_WAKEUPWT);
+    bool sleeping = strict_sleep && s->cpu->env.in_sleep &&
+                    (wake_wait || s->cpu->cmu_auto_sleep);
+    bool can_wake = wake_wait && enabled &&
+                    (s->io[G9001_IO_INT_ERTC] & G9001_IO_INT_RTC_BIT);
+
+    /*
+     * The clockless ITC cannot latch an edge. The CMU still sees it
+     * until clock supply restarts. A held level survives that restart.
+     */
+    if (enabled && (sleeping ? can_wake && asserted : tick || asserted)) {
+        s->io[G9001_IO_INT_FRTC] |= G9001_IO_INT_RTC_BIT;
+    }
+    g9001_update_irq(s);
+    if (strict_sleep) {
+        s1c33_cpu_set_cmu_wake(CPU(s->cpu),
+                                sleeping && can_wake && tick && !level_mode,
+                                can_wake && asserted);
+    }
+}
+
+/* OSC, before MCLKDIV, clocks the stabilization counter (E08 III.1.14). */
+static uint32_t g9001_cmu_selected_hz(G9001State *s)
+{
+    static const uint8_t osc3_div[] = { 1, 2, 4, 8, 16, 32, 1, 1 };
+    uint32_t clock = ldl_le_p(&s->io[G9001_IO_CMU_CLKCNTL]);
+    unsigned source = extract32(clock, 2, 2);
+    uint32_t pll = s->io[G9001_IO_CMU_PLL];
+    unsigned pll_div = extract32(clock, 20, 4);
+
+    if (source == 1) {
+        return (clock & G9001_CMU_SOSC1) ? G9001_OSC1_HZ : 0;
+    }
+    if (!(clock & G9001_CMU_SOSC3)) {
+        return 0;
+    }
+    if (source == 3) {
+        return (pll & G9001_CMU_PLLPOWR) ?
+               G9001_OSC3_HZ * (1 + extract32(pll, 4, 4)) /
+               (pll_div < 10 ? pll_div + 1 : 8) : 0;
+    }
+    return G9001_OSC3_HZ / osc3_div[extract32(clock, 8, 3)];
+}
+
+static uint64_t g9001_cmu_cycles_ns(uint64_t cycles, uint32_t hz)
+{
+    return DIV_ROUND_UP(cycles * 1000000000ULL, hz);
+}
+
+static bool g9001_cmu_enter_sleep(void *opaque)
+{
+    G9001State *s = opaque;
+    uint16_t options = lduw_le_p(&s->io[G9001_IO_CMU_OPT]);
+    unsigned cycles, hz;
+    uint64_t switch_ns, stabilize_ns;
+
+    timer_del(s->cmu_timer);
+    if (options & G9001_CMU_WAKEUPWT) {
+        return false;
+    }
+
+    hz = s->cmu_resume_hz = g9001_cmu_selected_hz(s);
+    if (!hz) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "g9001-cmu: SLP auto recovery has no source clock\n");
+        return true;
+    }
+
+    /* The manual specifies several tens of old OSC cycles, without a count. */
+    switch_ns = g9001_cmu_cycles_ns(G9001_CMU_SWITCH_CYCLES, s->cmu_active_hz);
+    cycles = (options >> 8) * ((options & G9001_CMU_TMHSP) ? 16 : 8192);
+    stabilize_ns = g9001_cmu_cycles_ns(cycles, hz);
+    timer_mod(s->cmu_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                           switch_ns + stabilize_ns);
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "g9001-cmu: SLP auto recovery %u->%u Hz, switch %" PRIu64
+                  " ns, stabilize %" PRIu64 " ns\n",
+                  s->cmu_active_hz, hz, switch_ns, stabilize_ns);
+    return true;
+}
+
+static void g9001_cmu_recover_clock(void *opaque)
+{
+    G9001State *s = opaque;
+
+    if (!s->cpu->env.in_sleep || !s->cpu->cmu_auto_sleep) {
+        return;
+    }
+    s->cmu_active_hz = s->cmu_resume_hz;
+    /* A held RTC level can reach the ITC once its clock is running again. */
+    if ((s->io[G9001_RTC_INTMODE] & G9001_RTC_INT_ENABLE) && g9001_rtc_held(s)) {
+        s->io[G9001_IO_INT_FRTC] |= G9001_IO_INT_RTC_BIT;
+        g9001_update_irq(s);
+    }
+    s1c33_cpu_set_cmu_wake(CPU(s->cpu), true, false);
+}
+
+static void g9001_cmu_reset(void *opaque)
+{
+    G9001State *s = opaque;
+
+    timer_del(s->cmu_timer);
+    s->cmu_active_hz = G9001_OSC3_HZ;
+    s->io[G9001_IO_CMU_CLKCNTL] = G9001_CMU_SOSC1 | G9001_CMU_SOSC3;
+    s->io[G9001_IO_CMU_CLKCNTL + 1] = 0;
+    s->io[G9001_IO_CMU_PLL] = 0;
+    s->io[G9001_IO_CMU_OPT] = 0;
+    s->io[G9001_IO_CMU_OPT + 1] = 0;
+}
+
+static void g9001_rtc_schedule(G9001State *s)
+{
+    static const int64_t period_ns[] = {
+        NANOSECONDS_PER_SECOND / 64, NANOSECONDS_PER_SECOND,
+        60 * NANOSECONDS_PER_SECOND, 3600 * NANOSECONDS_PER_SECOND,
+    };
+    uint8_t mode = s->io[G9001_RTC_INTMODE];
+    unsigned cycle = mode >> 2;
+    bool pulses = (mode & G9001_RTC_INT_ENABLE) &&
+                  !(mode & G9001_RTC_INT_LEVEL);
+    int64_t now, phase;
+
+    if ((s->io[G9001_RTC_CTRL] & G9001_RTC_COUNTER_STOP) ||
+        (!pulses && (s->io[G9001_RTC_INTSTAT] & G9001_RTC_PENDING))) {
+        timer_del(s->rtc_timer);
+        return;
+    }
+
+    g9001_rtc_update(s);
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    phase = now - s->rtc_tick_ns;
+    /* The minute/hour interrupts use the calendar's carry boundaries. */
+    if (cycle >= 2) {
+        phase += g9001_rtc_binary(s->io[G9001_RTC_SEC] & 0x7f) *
+                 NANOSECONDS_PER_SECOND;
+    }
+    if (cycle == 3) {
+        phase += g9001_rtc_binary(s->io[G9001_RTC_MIN] & 0x7f) *
+                 60 * NANOSECONDS_PER_SECOND;
+    }
+    timer_mod(s->rtc_timer, now + period_ns[cycle] - phase % period_ns[cycle]);
+}
+
+static void g9001_rtc_tick(void *opaque)
+{
+    G9001State *s = opaque;
+
+    uint8_t mode = s->io[G9001_RTC_INTMODE];
+
+    s->io[G9001_RTC_INTSTAT] |= G9001_RTC_PENDING;
+    if ((mode & (G9001_RTC_INT_LEVEL | G9001_RTC_INT_ENABLE)) ==
+        G9001_RTC_INT_ENABLE) {
+        uint32_t hz = g9001_cmu_selected_hz(s) ?: G9001_OSC3_HZ;
+
+        hz >>= extract32(s->io[G9001_IO_CMU_CLKCNTL + 1], 4, 1);
+        /*
+         * This board exposes a transient RTCIRQ in edge mode. Its exact
+         * lifetime is unmeasured, so approximate it with one MCLK cycle.
+         * ITC/CMU delivery and the internal pending bit are independent.
+         */
+        s->rtc_edge_read_until_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                    g9001_cmu_cycles_ns(1, hz);
+    }
+    g9001_rtc_update_irq(s, true);
+    g9001_rtc_schedule(s);
+}
+
 static uint64_t g9001_io_read(void *opaque, hwaddr offset, unsigned size)
 {
     G9001State *s = opaque;
     uint64_t value = 0;
     unsigned i;
+
+    if (offset >= G9001_RTC_CTRL && offset <= G9001_RTC_WEEK + 3) {
+        g9001_rtc_update(s);
+    }
 
     if (size == 4 && offset >= G9001_MP3_IO && offset < G9001_MP3_IO + 0x60) {
         return g9001_mp3_read(&s->mp3, offset - G9001_MP3_IO);
@@ -3159,6 +3693,10 @@ static uint64_t g9001_io_read(void *opaque, hwaddr offset, unsigned size)
             /* The init bit and the ready/busy status bits are self-clearing
              * on real silicon; the boot loader polls bits 4 and 3 here. */
             v = s->io[off] | G9001_SDRAMC_INI_READY;
+        } else if (off == G9001_RTC_INTSTAT &&
+                   !(s->io[G9001_RTC_INTMODE] & G9001_RTC_INT_LEVEL)) {
+            v = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->rtc_edge_read_until_ns ?
+                G9001_RTC_PENDING : 0;
         } else if (off == G9001_IO_SDRAMC_REF + 3) {
             /* SDRAM accesses are synchronous, so self-refresh starts at once. */
             v = s->io[off] & ~G9001_SDRAMC_REF_SELDO;
@@ -3193,6 +3731,12 @@ static void g9001_io_write(void *opaque, hwaddr offset, uint64_t value,
 {
     G9001State *s = opaque;
     unsigned i;
+    bool t16_changed = false;
+    bool beep_changed = false;
+
+    if (offset >= G9001_RTC_CTRL && offset <= G9001_RTC_WEEK + 3) {
+        g9001_rtc_update(s);
+    }
 
     if (size == 4 && offset >= G9001_MP3_IO && offset < G9001_MP3_IO + 0x60) {
         g9001_mp3_write(s, offset - G9001_MP3_IO, value);
@@ -3229,6 +3773,8 @@ static void g9001_io_write(void *opaque, hwaddr offset, uint64_t value,
 
         if (timer_index >= 0) {
             g9001_t16_write(s, timer_index, off, v);
+            t16_changed |= timer_index == G9001_T16_0_INDEX;
+            beep_changed |= timer_index == G9001_T16_0_INDEX;
             continue;
         }
 
@@ -3268,21 +3814,66 @@ static void g9001_io_write(void *opaque, hwaddr offset, uint64_t value,
             s->io[off] &= ~v;
             g9001_update_irq(s);
             break;
+        case G9001_IO_INT_FRTC:
+            if (s->io[G9001_IO_INT_RSTONLY] & BIT(0)) {
+                s->io[off] &= ~v;
+            } else {
+                s->io[off] = v & 0x7f;
+            }
+            g9001_rtc_update_irq(s, false);
+            break;
         case G9001_IO_INT_FDMA:
             if (s->io[G9001_IO_INT_RSTONLY] & BIT(0)) {
                 s->io[off] &= ~v;
             } else {
                 s->io[off] = v & 0x1f;
             }
+            g9001_update_irq(s);
             break;
         case G9001_IO_INT_E16T01:
+            t16_changed = true;
+            s->io[off] = v;
+            g9001_update_irq(s);
+            break;
         case G9001_IO_INT_E16T45:
         case G9001_IO_INT_EK01_EP03:
+        case G9001_IO_INT_PRTC:
         case G9001_IO_INT_PK01L:
+        case 0x0263:                  /* pINT_PHD01L */
+        case 0x0271:                  /* pINT_EHDMA */
         case 0x0266:                  /* pINT_P16T01 */
         case 0x0268:                  /* pINT_P16T45 */
             s->io[off] = v;
             g9001_update_irq(s);
+            break;
+        case G9001_IO_INT_ERTC:
+        case G9001_IO_CMU_OPT:
+            s->io[off] = v;
+            g9001_rtc_update_irq(s, false);
+            break;
+        case G9001_RTC_INTSTAT:
+            if (v & G9001_RTC_PENDING) {
+                s->io[off] &= ~G9001_RTC_PENDING;
+                s->rtc_edge_read_until_ns = 0;
+            }
+            g9001_rtc_update_irq(s, false);
+            break;
+        case G9001_RTC_INTMODE:
+            v &= 0xf;
+            if (v != s->io[off]) {
+                s->rtc_edge_read_until_ns = 0;
+            }
+            s->io[off] = v;
+            g9001_rtc_update_irq(s, false);
+            break;
+        case G9001_RTC_CTRL:
+            if (v & G9001_RTC_COUNTER_STOP) {
+                s->rtc_edge_read_until_ns = 0;
+            }
+            s->io[off] = v;
+            break;
+        case G9001_RTC_INTSTAT + 1 ... G9001_RTC_INTSTAT + 3:
+        case G9001_RTC_INTMODE + 1 ... G9001_RTC_INTMODE + 3:
             break;
         case G9001_IO_KEYINTSEL:
             s->io[off] = v & 0x77;
@@ -3290,15 +3881,27 @@ static void g9001_io_write(void *opaque, hwaddr offset, uint64_t value,
             break;
         case G9001_IO_CMU_GATEDCLK0:
         case G9001_IO_CMU_GATEDCLK1:
-        case G9001_IO_CMU_OPT:
             s->io[off] = v;
             break;
         case G9001_IO_CMU_CLKCNTL:
         case G9001_IO_CMU_CLKCNTL + 1:
+            g9001_t16_advance(s, G9001_T16_5_INDEX);
+            /* fall through */
+        case G9001_IO_T16_0CLKCTL:
+            g9001_t16_advance(s, G9001_T16_0_INDEX);
+            s->io[off] = v;
+            g9001_update_irq(s);
+            t16_changed = true;
+            beep_changed = true;
+            break;
         case G9001_IO_T16_5CLKCTL:
             g9001_t16_advance(s, G9001_T16_5_INDEX);
             s->io[off] = v;
             g9001_update_irq(s);
+            break;
+        case G9001_IO_P1_03_CFP:
+            s->io[off] = v;
+            beep_changed = true;
             break;
         case G9001_IO_SDRAMC_INI:
             s->io[off] = v;
@@ -3328,6 +3931,15 @@ static void g9001_io_write(void *opaque, hwaddr offset, uint64_t value,
             s->io[off] = v & BIT(0);
             if (s->io[off] && (s->io[G9001_IO_HS2_TF] & BIT(0))) {
                 g9001_hsdma_run_ch2(s);
+            }
+            break;
+        case 0x112c:                 /* HSDMA0 enable */
+        case 0x1c0c:                 /* I2S start */
+            s->io[off] = v & BIT(0);
+            g9001_pcm_arm(s);
+            if (off == 0x1c0c && !(v & 1)) {
+                s->io[0x1c14] = 1;
+                g9001_pcm_finish(s);
             }
             break;
         case G9001_IO_HS3_EN:
@@ -3378,6 +3990,15 @@ static void g9001_io_write(void *opaque, hwaddr offset, uint64_t value,
             s->io[off] = v;
             break;
         }
+    }
+    if (t16_changed) {
+        g9001_t16_schedule(s);
+    }
+    if (beep_changed) {
+        g9001_beep_update(s);
+    }
+    if (offset >= G9001_RTC_INTSTAT && offset <= G9001_RTC_WEEK + 3) {
+        g9001_rtc_schedule(s);
     }
 }
 
@@ -3905,6 +4526,13 @@ static void g9001_init(MachineState *machine)
     s->area7_ptr = memory_region_get_ram_ptr(&s->area7);
 
     g9001_active = s;
+    {
+        struct tm rtc;
+        qemu_get_timedate(&rtc, 0);
+        s->io[G9001_RTC_CTRL] = 0x10;
+        s->rtc_tick_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        g9001_rtc_store(s, &rtc);
+    }
     g9001_nand_reset(s);
     if (!g9001_nand_open(s, gms->nand_image_path)) {
         info_report("g9001: running without a NAND image "
@@ -3917,10 +4545,8 @@ static void g9001_init(MachineState *machine)
     /*
      * core-variant = E08 keeps the full 32-bit trap-table/jump address (its
      * SDRAM sits above 0x10000000), unlike the L05's 28-bit internal bus.
-     * slp-as-nop is a machine property (default on): the boot loader and the
-     * OS use SLP as a short "clock unit settled" delay while PSR.IE is clear,
-     * so nothing could ever wake the CPU in the model.  Turn it off with
-     * -M g9001,slp-as-nop=off to model the real wait.
+     * slp-as-nop defaults to on for compatibility. Set it off to model
+     * the CMU automatic clock recovery and the RTC interrupt wake paths.
      */
     cpu = S1C33_CPU(s1c33_cpu_create(machine->cpu_type, S1C33_CORE_E08,
                                      gms->slp_as_nop));
@@ -3932,8 +4558,22 @@ static void g9001_init(MachineState *machine)
                                                  &g9001_keyboard_handler);
     qemu_input_handler_activate(s->kbd_handler);
 
-    s->t16_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, g9001_t16_cb, s);
-    timer_mod(s->t16_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+    s->t16_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, g9001_t16_cb, s);
+    s->rtc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, g9001_rtc_tick, s);
+    if (!gms->slp_as_nop) {
+        s->cmu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, g9001_cmu_recover_clock, s);
+        s->cpu->cmu_sleep_notify = g9001_cmu_enter_sleep;
+        s->cpu->cmu_opaque = s;
+        g9001_cmu_reset(s);
+        qemu_register_reset(g9001_cmu_reset, s);
+    }
+    s->pcm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, g9001_pcm_done, s);
+    if (gms->audio_player || gms->pcm_output) {
+        s->pcm_clip = g_byte_array_new();
+    }
+    s->io[0x1c14] = 1;
+    g9001_t16_schedule(s);
+    g9001_rtc_schedule(s);
 
     g9001_boot_from_nand(s);
 
@@ -4041,6 +4681,32 @@ static void g9001_set_audio_output(Object *obj, const char *value, Error **errp)
 
     g_free(gms->audio_output);
     gms->audio_output = g_strdup(value);
+}
+
+static char *g9001_get_pcm_output(Object *obj, Error **errp)
+{
+    return g_strdup(G9001_MACHINE(obj)->pcm_output);
+}
+
+static void g9001_set_pcm_output(Object *obj, const char *value, Error **errp)
+{
+    G9001MachineState *gms = G9001_MACHINE(obj);
+
+    g_free(gms->pcm_output);
+    gms->pcm_output = g_strdup(value);
+}
+
+static char *g9001_get_beep_output(Object *obj, Error **errp)
+{
+    return g_strdup(G9001_MACHINE(obj)->beep_output);
+}
+
+static void g9001_set_beep_output(Object *obj, const char *value, Error **errp)
+{
+    G9001MachineState *gms = G9001_MACHINE(obj);
+
+    g_free(gms->beep_output);
+    gms->beep_output = g_strdup(value);
 }
 
 static char *g9001_get_nand_image(Object *obj, Error **errp)
@@ -4421,11 +5087,19 @@ static void g9001_machine_instance_init(Object *obj)
     object_property_add_str(obj, "audio-player",
                             g9001_get_audio_player, g9001_set_audio_player);
     object_property_set_description(obj, "audio-player",
-                                    "Play dictionary MP3 via an ffplay-compatible executable");
+                                    "Play dictionary MP3 and buzzer WAV via an ffplay-compatible executable");
     object_property_add_str(obj, "audio-output",
                             g9001_get_audio_output, g9001_set_audio_output);
     object_property_set_description(obj, "audio-output",
                                     "Write the last dictionary pronunciation to this MP3 file");
+    object_property_add_str(obj, "pcm-output",
+                            g9001_get_pcm_output, g9001_set_pcm_output);
+    object_property_set_description(obj, "pcm-output",
+                                    "Write the last HSDMA0 I2S playback to this WAV file");
+    object_property_add_str(obj, "beep-output",
+                            g9001_get_beep_output, g9001_set_beep_output);
+    object_property_set_description(obj, "beep-output",
+                                    "Write the last buzzer tone to this WAV file");
     object_property_add_str(obj, "nand-image",
                             g9001_get_nand_image, g9001_set_nand_image);
     object_property_set_description(obj, "nand-image",
@@ -4770,6 +5444,8 @@ static void g9001_machine_instance_finalize(Object *obj)
 
     g_free(gms->audio_player);
     g_free(gms->audio_output);
+    g_free(gms->beep_output);
+    g_free(gms->pcm_output);
     g_free(gms->nand_image_path);
     g_free(gms->nand_bad_blocks);
     g_free(gms->debug_lcd_dump_path);
@@ -4781,6 +5457,13 @@ static void g9001_machine_instance_finalize(Object *obj)
     if (g9001_active != NULL) {
         g9001_nand_close(g9001_active);
         g_clear_pointer(&g9001_active->mp3.clip, g_byte_array_unref);
+        timer_free(g9001_active->pcm_timer);
+        timer_free(g9001_active->rtc_timer);
+        if (g9001_active->cmu_timer) {
+            qemu_unregister_reset(g9001_cmu_reset, g9001_active);
+            timer_free(g9001_active->cmu_timer);
+        }
+        g_clear_pointer(&g9001_active->pcm_clip, g_byte_array_unref);
         if (g9001_active->mmc.fd >= 0) {
             close(g9001_active->mmc.fd);
         }
